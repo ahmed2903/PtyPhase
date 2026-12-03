@@ -102,6 +102,17 @@ def parse_args():
                         "start-up log prints intensity percentiles to help choose it.")
     g.add_argument("--threshold_mode", type=str, default="mask", choices=["mask", "zero"],
                    help="mask: below-threshold pixels do not enter the loss; zero: they are fitted as dark.")
+    g.add_argument("--background", type=str, default="none", choices=["none", "global", "image"],
+                   help="Incoherent background in the model, I_j = |IFFT2(P S)|^2 + B_j with B >= 0 uniform over "
+                        "the scan: none (default), one B for all images, or one B per image (detector pixel).")
+    g.add_argument("--bg_init", type=str, default="auto",
+                   help="Background start, input-image units: a number, or 'auto' (5th percentile of each image "
+                        "blurred by 2 px; median over images for --background global). With --init amplitude "
+                        "it is subtracted before the amplitude fit.")
+    g.add_argument("--lr_bg", type=float, default=1e-2,
+                   help="Learning rate of the background (internal units: images scaled to mean 1).")
+    g.add_argument("--bg_start", type=int, default=0, help="Epoch from which the background is learnt.")
+    g.add_argument("--bg_fixed", action="store_true", help="Keep the background at its start value.")
     g.add_argument("--mask_unmeasured", action=argparse.BooleanOptionalAction, default=True,
                    help="Hold spectrum voxels that no data sample reaches (q_z padding, uncovered edges) at 0, "
                         "so regularisers cannot fill them (default on; --no-mask_unmeasured to free them).")
@@ -217,18 +228,24 @@ def main():
                    init=args.init, device=args.device, dtype=args.dtype, pupil_model=args.pupil_model,
                    freeze_pupil_amp=args.freeze_pupil_amp,
                    spectrum_mask="measured" if args.mask_unmeasured else None,
-                   pixel_threshold=args.pixel_threshold, threshold_mode=args.threshold_mode)
+                   pixel_threshold=args.pixel_threshold, threshold_mode=args.threshold_mode,
+                   background=None if args.background == "none" else args.background,
+                   bg_init=args.bg_init if args.bg_init == "auto" else float(args.bg_init))
     pupil_init = engine.pupil_func.copy()
     cover = engine.pupil_cover_mask()
     print(f"Pupil coverage: {100 * cover.sum() / max((np.abs(engine.ctf) > 0).sum(), 1):.1f}% of the aperture")
 
     opt_cls = torch.optim.Adam if args.optimiser == "adam" else torch.optim.SGD
+    learn_bg = args.background != "none" and not args.bg_fixed
     engine.set_optimiser(lr_spectrum=args.lr_spectrum,
-                         lr_pupil=None if args.fixed_pupil else args.lr_pupil, optimiser=opt_cls)
+                         lr_pupil=None if args.fixed_pupil else args.lr_pupil, optimiser=opt_cls,
+                         lr_background=args.lr_bg if learn_bg else None)
     if args.lr_decay is not None:
         engine.set_scheduler(torch.optim.lr_scheduler.ExponentialLR, "spectrum", gamma=args.lr_decay)
         if not args.fixed_pupil:
             engine.set_scheduler(torch.optim.lr_scheduler.ExponentialLR, "pupil", gamma=args.lr_decay)
+        if learn_bg:
+            engine.set_scheduler(torch.optim.lr_scheduler.ExponentialLR, "background", gamma=args.lr_decay)
 
     # _______________ Optimise _______________
     if engine.device.type == "cuda":
@@ -246,11 +263,15 @@ def main():
 
     engine.run(epochs=args.epochs, batch_size=args.batch_size, pupil_start=args.pupil_start, regularisers=regs,
                alternate=args.alternate, loss=args.loss, normalise_pupil=not args.no_normalise_pupil,
-               log_every=args.log_every, seed=args.seed)
+               log_every=args.log_every, seed=args.seed, bg_start=args.bg_start)
     peak = torch.cuda.max_memory_allocated() / 1e9 if engine.device.type == "cuda" else float("nan")
     rt = float(np.sum(engine.epoch_times))
     print(f"Optimisation: {args.epochs} epochs, {rt:.0f} s, final loss {engine.losses[-1]:.4e}, "
           f"data misfit {engine.data_misfits[-1]:.4e}, peak GPU memory {peak:.2f} GB")
+    if engine.background is not None:
+        Bf, B0 = engine.background_values, engine.bg_init_values
+        print(f"Background: median {np.median(Bf):.4g} (start {np.median(B0):.4g}), min {Bf.min():.4g}, "
+              f"max {Bf.max():.4g}; {100 * Bf.mean() / engine.img_scale:.1f}% of the mean image intensity")
     # the gauge rescales P, so compare on the covered pupil up to a scale
     p0, p1 = pupil_init[cover], engine.pupil_func[cover]
     p1 = p1 * (np.vdot(p1, p0) / np.vdot(p1, p1))
@@ -297,6 +318,8 @@ def main():
         'qz_oversample': args.qz_oversample,
         'nz_pad': args.nz_pad,
         'mask_unmeasured': args.mask_unmeasured,
+        'lr_bg': args.lr_bg,
+        'bg_start': args.bg_start,
         'dz': engine.dz,
         'init': args.init,
         'seed': str(args.seed),
@@ -312,7 +335,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     tag = f"_{args.tag}" if args.tag else ""
     save_path = str(out_dir / f"recon_opt_scan{roi.scan_num}_{args.axis_flip}_{args.pupil_model}"
-                              f"_ep{args.epochs}{'_tv%g' % args.tv_weight if args.tv_weight > 0 else ''}{'_sup%g' % args.support_weight if args.support_size and args.support_weight > 0 else ''}{'_sw' if args.support_size and args.sw_threshold is not None else ''}{('_thr%g%s' % (args.pixel_threshold, 'z' if args.threshold_mode == 'zero' else '')) if args.pixel_threshold is not None else ''}{tag}_{time_str}.h5")
+                              f"_ep{args.epochs}{'_tv%g' % args.tv_weight if args.tv_weight > 0 else ''}{'_sup%g' % args.support_weight if args.support_size and args.support_weight > 0 else ''}{'_sw' if args.support_size and args.sw_threshold is not None else ''}{('_thr%g%s' % (args.pixel_threshold, 'z' if args.threshold_mode == 'zero' else '')) if args.pixel_threshold is not None else ''}{'_bg' + args.background[0] if args.background != 'none' else ''}{tag}_{time_str}.h5")
     engine.save_reconsturction(save_path, metadata=meta)
     print(f"Saved {save_path}")
 

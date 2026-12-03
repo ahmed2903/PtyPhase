@@ -2,9 +2,10 @@
 Gradient-based 3D reconstruction: fit one 3D spectrum S(q_z, K0, K1) (and the pupil) to the
 measured coherent-image intensities by minimising
 
-    L = loss(|IFFT2c(P(k_in0 + K) * S(q_z(K), K))|^2, I_meas) + sum_r w_r * R_r
+    L = loss(|IFFT2c(P(k_in0 + K) * S(q_z(K), K))|^2 [+ B_j], I_meas) + sum_r w_r * R_r
 
-with torch autograd and a torch optimiser (Adam by default). The forward model and its
+with torch autograd and a torch optimiser (Adam by default). B_j >= 0 is an optional incoherent
+background (prepare(background='global'|'image'); off by default). The forward model and its
 geometry are the 3D-coupled one of `projection.phase_abstract_3d` (every (image, K) sample at
 its own Ewald q_z), so the data interface, `prepare()` and the saved h5 layout are identical to
 `FourierPtycho3DEngine`.
@@ -25,15 +26,25 @@ import time
 import h5py
 import numpy as np
 import torch
+from scipy.ndimage import gaussian_filter
 
 from ..projection.phase_abstract_3d import PhaseRetrieval3DBase, Plot3D
-from ..projection.algorithms_3d import pupil_coverage
+from ..projection.algorithms_3d import pupil_coverage, fit_object
 from .forward import EwaldSampler, abs2, ifft2c, ifft3c
 from .losses import get_loss
-from .models import Spectrum3D, PixelPupil, PolyPupil, square_poly_basis, fit_poly_coeffs
+from .models import Spectrum3D, PixelPupil, PolyPupil, Background, square_poly_basis, fit_poly_coeffs
 from .regularisers import RegContext
 
 _DTYPES = {"float64": torch.float64, "float32": torch.float32}
+
+
+def estimate_background(images, sigma=2.0, percentile=5.0):
+    """Per-image background estimate, (N,): the `percentile` of each image after a Gaussian blur
+    of `sigma` pixels (the blur averages down the shot noise of low-count pixels; a low percentile
+    of the blurred image sits in the darkest region, which for a compact object is background).
+    Biased low by the residual noise, which is the safe side for a start value."""
+    blurred = gaussian_filter(np.asarray(images, dtype=float), sigma=(0, sigma, sigma))
+    return np.percentile(blurred.reshape(len(blurred), -1), percentile, axis=1)
 
 
 class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
@@ -45,13 +56,16 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
         self.reg_info = {}          # name -> description (saved as attrs)
         self.total_losses = []      # data loss + sum_r weight * penalty, per epoch
         self.epoch_times = []
-        self.spectrum_optimiser = self.pupil_optimiser = None
-        self.spectrum_scheduler = self.pupil_scheduler = None
+        self.spectrum_optimiser = self.pupil_optimiser = self.background_optimiser = None
+        self.spectrum_scheduler = self.pupil_scheduler = self.background_scheduler = None
+        self.background = None      # Background module, or None (no background term)
+        self.bg_history = []        # mean background per epoch (input units)
 
     # ------------------------------------------------------------- prepare
     def prepare(self, device="cuda", dtype="float64", pupil_model="pixel",
                 freeze_pupil_amp=False, pupil_coeffs=None, u_max=None,
-                spectrum_mask=None, pixel_threshold=None, threshold_mode="mask", **kwargs):
+                spectrum_mask=None, pixel_threshold=None, threshold_mode="mask",
+                background=None, bg_init="auto", **kwargs):
         """
         kwargs go to PhaseRetrieval3DBase.prepare (extend, dqz, qz_oversample, nz_pad, eps,
         support, z_extent_nm, support_iters, init). Then:
@@ -73,10 +87,54 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
                                      model is free there;
                             'zero' - set to 0 in the data the model is fitted to (kept in the loss:
                                      the model is pushed to be dark there).
-                            The initial spectrum (init='amplitude') still uses the raw images.
+                            The initial spectrum (init='amplitude') still uses the raw images
+                            (minus the background start, if there is a background).
+        background        : None (default) - model intensity |IFFT2c(P S)|^2 only;
+                            'global' - plus one incoherent background B >= 0 for all images;
+                            'image'  - plus one B_j >= 0 per image (detector pixel).
+                            B is uniform over each image's scan positions. It is learnt only if
+                            set_optimiser() gets lr_background.
+        bg_init           : start value of B, in the units of the input images: a number, an (N,)
+                            array, or 'auto' (estimate_background: 5th percentile of each image
+                            blurred by 2 px; 'global' takes the median over images).
+                            With init='amplitude' the start spectrum is fitted to
+                            sqrt(max(I - B_start, 0)), so the background is not put into S
+                            (through a flat pupil it would add up in the K=0 column).
         """
+        init = kwargs.get("init", "ones")
+        refit_amplitude = (background is not None and init == "amplitude"
+                           and self.rec_fourier_obj is None)
+        if refit_amplitude:
+            kwargs = dict(kwargs, init="ones")            # the amplitude fit is done below
         super().prepare(**kwargs)
         self.PSI = None                                   # not used here; free the memory
+
+        # ---- background start (input units) and the amplitude init without it ----
+        self.bg_mode, self.bg_init_desc, self.bg_init_values = background, None, None
+        if background is not None:
+            if isinstance(bg_init, str):
+                if bg_init != "auto":
+                    raise ValueError("bg_init must be a number, an (N,) array or 'auto'")
+                B0 = estimate_background(self.images)
+            else:
+                B0 = np.broadcast_to(np.asarray(bg_init, dtype=float), (self.num_images,)).copy()
+            if background == "global":
+                B0 = np.full(self.num_images, np.median(B0))
+            B0 = np.clip(B0, 0, None)
+            self.bg_init_values = B0
+            self.bg_init_desc = bg_init if isinstance(bg_init, str) else (
+                f"{float(np.mean(B0)):g}" if np.ndim(bg_init) == 0 else "array")
+            m = float(np.mean(self.images))
+            print(f"Background '{background}', start ({self.bg_init_desc}): median {np.median(B0):.4g}, "
+                  f"min {B0.min():.4g}, max {B0.max():.4g} (input units; mean image intensity {m:.4g}, "
+                  f"so {100 * np.mean(B0) / m:.1f}% of the signal)")
+            if refit_amplitude:
+                amp = self.forward_fft_images(
+                    np.sqrt(np.clip(self.images - B0[:, None, None], 0, None)).astype(complex))
+                self.rec_fourier_images = fit_object(self.geom, amp, self.pupil_func,
+                                                     np.zeros(self.geom.obj_shape, complex))
+                print("Initial spectrum: amplitude fit of sqrt(max(I - B_start, 0))")
+
         self.device = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
         if self.device.type == "cuda":
             cc = torch.cuda.get_device_capability(self.device)
@@ -160,6 +218,10 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
         else:
             raise ValueError("pupil_model must be 'pixel' or 'poly'")
 
+        if background is not None:
+            self.background = Background(background, self.num_images, self.bg_init_values / self.img_scale,
+                                         real_dtype=rd, device=dev)
+
         self._sync_numpy()
         print(f"Optimiser engine on {self.device} ({dtype}): {self.num_images} images "
               f"{tuple(self.img_shape)}, spectrum {self.geom.obj_shape}, pupil {P0.shape} ({pupil_model})")
@@ -181,25 +243,35 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
         return self.pupil_cover
 
     # ----------------------------------------------------------- optimisers
-    def set_optimiser(self, lr_spectrum, lr_pupil=None, optimiser=torch.optim.Adam, **kwargs):
-        """Separate optimisers for the spectrum and the pupil (so a frozen pupil keeps its
-        optimiser state untouched). kwargs go to both (e.g. betas, weight_decay)."""
+    def set_optimiser(self, lr_spectrum, lr_pupil=None, optimiser=torch.optim.Adam, lr_background=None,
+                      **kwargs):
+        """Separate optimisers for the spectrum, the pupil and the background (so a frozen one keeps
+        its optimiser state untouched). kwargs go to all (e.g. betas, weight_decay).
+        lr_background: learning rate of B in the internal units (images scaled to mean 1); None keeps
+        B fixed at its start value. Ignored without a background."""
         self.spectrum_optimiser = optimiser(self.spectrum.parameters(), lr=lr_spectrum, **kwargs)
         if lr_pupil is not None:
             self.pupil_optimiser = optimiser(self.pupil.parameters(), lr=lr_pupil, **kwargs)
+        if self.background is not None and lr_background is not None:
+            self.background_optimiser = optimiser(self.background.parameters(), lr=lr_background, **kwargs)
 
     def set_scheduler(self, scheduler, which="spectrum", **kwargs):
-        """torch.optim.lr_scheduler class for 'spectrum' or 'pupil'; stepped once per epoch."""
-        opt = self.spectrum_optimiser if which == "spectrum" else self.pupil_optimiser
+        """torch.optim.lr_scheduler class for 'spectrum', 'pupil' or 'background'; stepped once
+        per epoch."""
+        opt = getattr(self, f"{which}_optimiser")
+        if opt is None:
+            raise RuntimeError(f"no {which} optimiser (set_optimiser first)")
         setattr(self, f"{which}_scheduler", scheduler(opt, **kwargs))
 
     # ------------------------------------------------------------- main loop
     def run(self, epochs, batch_size=None, pupil_start=0, alternate=None, regularisers=(),
-            loss="l2_intensity", normalise_pupil=True, log_every=1, seed=None):
+            loss="l2_intensity", normalise_pupil=True, log_every=1, seed=None, bg_start=0):
         """
         epochs       : passes over all images.
         batch_size   : images per optimiser step (None = all, i.e. full-batch gradient).
         pupil_start  : epoch (counted over all run() calls) from which the pupil is learnt.
+        bg_start     : epoch from which the background is learnt (if it has an optimiser; it is
+                       always in the forward model). Not affected by `alternate`.
         alternate    : (n_spec, n_pup) - cycle n_spec spectrum-only epochs with n_pup
                        pupil-only epochs (after pupil_start). None = both every step.
         regularisers : iterable of Regulariser; each added as weight(epoch) * penalty.
@@ -248,6 +320,10 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
                 p.requires_grad_(do_spec)
             for p in self.pupil.parameters():
                 p.requires_grad_(do_pup)
+            do_bg = self.background_optimiser is not None and ep >= bg_start
+            if self.background is not None:
+                for p in self.background.parameters():
+                    p.requires_grad_(do_bg)
 
             order = torch.randperm(N, generator=gen) if B < N else torch.arange(N)
             ep_loss, ep_misfit, ep_total = 0.0, 0.0, 0.0
@@ -264,10 +340,14 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
                     self.spectrum_optimiser.zero_grad(set_to_none=True)
                 if do_pup:
                     self.pupil_optimiser.zero_grad(set_to_none=True)
+                if do_bg:
+                    self.background_optimiser.zero_grad(set_to_none=True)
 
                 S = self.spectrum()
                 P = self.pupil()
                 I_pred = abs2(ifft2c(self.sampler.fields(S, P, idx)))
+                if self.background is not None:
+                    I_pred = I_pred + self.background(idx)
                 I_meas = I_all[idx]
                 W = None if W_all is None else W_all[idx]
                 total = loss_fn(I_pred, I_meas, norm, W)
@@ -298,15 +378,22 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
                     self.pupil_optimiser.step()
                     if normalise_pupil:
                         self._normalise_gauge()
+                if do_bg:
+                    self.background_optimiser.step()
+                    self.background.clamp_()
 
             if do_spec and self.spectrum_scheduler is not None:
                 self.spectrum_scheduler.step()
             if do_pup and self.pupil_scheduler is not None:
                 self.pupil_scheduler.step()
+            if do_bg and self.background_scheduler is not None:
+                self.background_scheduler.step()
 
             self.losses.append(ep_loss)
             self.total_losses.append(ep_total)
             self.data_misfits.append(ep_misfit)
+            if self.background is not None:
+                self.bg_history.append(float(self.background.B.detach().mean()) * self.img_scale)
             for r in regularisers:
                 self.reg_losses[r.name].append(ep_regs[r.name])
                 self.reg_weights[r.name].append(weights[r.name])
@@ -316,9 +403,10 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
             if log_every and (ep % log_every == 0):
                 regs = "".join(f", {k} = {v:.4e} (w {weights[k]:.2e})" for k, v in ep_regs.items())
                 tot = f", total = {ep_total:.4e}" if regularisers else ""
-                what = ("S+P" if do_spec and do_pup else "S" if do_spec else "P")
+                what = ("S+P" if do_spec and do_pup else "S" if do_spec else "P") + ("+B" if do_bg else "")
+                bg = f", B mean = {self.bg_history[-1]:.4g}" if self.background is not None else ""
                 print(f"Epoch {ep} [{what}]: loss = {ep_loss:.4e}{tot}, data misfit = {ep_misfit:.4e}"
-                      f"{regs} ({self.epoch_times[-1]:.2f} s)")
+                      f"{regs}{bg} ({self.epoch_times[-1]:.2f} s)")
 
         self._sync_numpy()
 
@@ -340,6 +428,8 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
         self.pupil_func = self.pupil().cpu().numpy()
         self.obj_3D = self.inverse_fft_3d(S)
         self.rec_obj_images = self.obj_3D
+        self.background_values = (None if self.background is None
+                                  else self.background.per_image().cpu().numpy() * self.img_scale)
 
     @torch.no_grad()
     def current_object(self):
@@ -348,8 +438,11 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
 
     @torch.no_grad()
     def predict_intensities(self, idx=None):
-        """Model intensities in the input-image units, (N or B, n0, n1) numpy."""
+        """Model intensities in the input-image units, (N or B, n0, n1) numpy, including the
+        background if there is one."""
         I = self.sampler.intensities(self.spectrum(), self.pupil(), idx)
+        if self.background is not None:
+            I = I + self.background(idx)
         return I.cpu().numpy() * self.img_scale
 
     def save_reconsturction(self, file_path, metadata={}):
@@ -357,7 +450,10 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
                         image_scale=self.img_scale,
                         pixel_threshold=str(getattr(self, "pixel_threshold", None)),
                         threshold_mode=str(getattr(self, "threshold_mode", None)),
-                        masked_pixel_fraction=getattr(self, "masked_pixel_fraction", 0.0))
+                        masked_pixel_fraction=getattr(self, "masked_pixel_fraction", 0.0),
+                        background=str(getattr(self, "bg_mode", None)),
+                        bg_init=str(getattr(self, "bg_init_desc", None)),
+                        bg_learnt=self.background_optimiser is not None)
         super().save_reconsturction(file_path, metadata)
         with h5py.File(file_path, "a") as h5f:
             losses = h5f["Losses"]
@@ -374,6 +470,16 @@ class OptimFourierPtycho3D(PhaseRetrieval3DBase, Plot3D):
                 ds = h5f["Reconstructed_data"].create_dataset("Spectrum_mask", data=self.spectrum_mask,
                                                               compression="gzip")
                 ds.attrs["note"] = "S held at 0 outside (q_z, Kx, Ky)"
+            if self.background is not None:
+                g = h5f["Reconstructed_data"]
+                ds = g.create_dataset("Background", data=self.background_values)
+                ds.attrs["note"] = ("incoherent background per image, input-image units: model "
+                                    "I_j = |IFFT2c(P S)|^2 + B_j; engine image order (streaks concatenated)")
+                ds.attrs["mode"] = self.bg_mode
+                g.create_dataset("Background_init", data=self.bg_init_values)
+                g["Background_init"].attrs["source"] = str(self.bg_init_desc)
+                d = losses.create_dataset("background_mean", data=np.array(self.bg_history))
+                d.attrs["note"] = "mean background over images per epoch, input-image units"
             for r in getattr(self, "_regularisers", []):
                 for key, arr in (r.save_arrays().items() if hasattr(r, "save_arrays") else []):
                     if arr is not None:

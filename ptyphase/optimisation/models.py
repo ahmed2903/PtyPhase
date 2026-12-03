@@ -1,5 +1,6 @@
 """
-Learnable quantities: the 3D object spectrum and the pupil.
+Learnable quantities: the 3D object spectrum, the pupil and (optionally) an incoherent
+background.
 
 Complex quantities are stored as (real, imag) float parameters, not (amplitude, phase):
 the phase gradient is singular where |S| = 0, and most of the 3D spectrum is near zero.
@@ -82,6 +83,44 @@ class PixelPupil(nn.Module):
         else:
             self.re.div_(c)
             self.im.div_(c)
+
+
+class Background(nn.Module):
+    """Incoherent background added to the model intensity: I_j = |IFFT2c(P S)|^2 + B_j.
+
+    Uniform over each image's scan positions; B >= 0 (clamped after every step, `clamp_`).
+    Not touched by the P/S gauge.
+
+    mode : 'global' - one value shared by all images;
+           'image'  - one value per image (detector pixel), (N,).
+    B0   : start value(s) in the engine's internal intensity units (scalar or (N,)).
+    """
+
+    def __init__(self, mode, n_images, B0=0.0, real_dtype=torch.float64, device="cpu"):
+        super().__init__()
+        if mode not in ("global", "image"):
+            raise ValueError("background mode must be 'global' or 'image'")
+        self.mode = mode
+        B0 = np.broadcast_to(np.asarray(B0, dtype=float), (n_images,))
+        B0 = np.array([np.mean(B0)]) if mode == "global" else B0.copy()
+        self.B = nn.Parameter(torch.as_tensor(np.clip(B0, 0, None), dtype=real_dtype, device=device))
+        self.n_images = n_images
+
+    def forward(self, idx=None):
+        """(B, 1, 1) background of the images `idx` (None = all), broadcastable onto (B, n0, n1)."""
+        if self.mode == "global":
+            n = self.n_images if idx is None else len(idx)
+            return self.B.expand(n)[:, None, None]
+        b = self.B if idx is None else self.B[idx]
+        return b[:, None, None]
+
+    def per_image(self):
+        """(N,) tensor of every image's background."""
+        return self.forward()[:, 0, 0]
+
+    @torch.no_grad()
+    def clamp_(self):
+        self.B.clamp_(min=0.0)
 
 
 def square_poly_basis(k0_axis, k1_axis, u_max, centre=(0.0, 0.0)):
