@@ -11,6 +11,9 @@
 # Polynomial pupil started from speckle tracking:
 #   OUTDIR=recon_opt_poly sbatch .../run_recon_opt.sh --input ... --pupil_model poly --meta_pupil st_phase.npy
 #
+# Tag the output file by a loop variable (file ends in _box150_job<ID>_<date>.h5):
+#   for sz in 150 195; do TAG=box$sz OUTDIR=box_scan sbatch .../run_recon_opt.sh --input ... --support_size $sz; done
+#
 # One job per axis flip:
 #   for f in xy x_neg_y neg_x_y neg_x_neg_y; do
 #       sbatch .../run_recon_opt.sh --input newData/roi-A_scan-484_binned4.h5 --epochs 2000 --axis_flip $f
@@ -32,6 +35,8 @@ SCRIPT=/gpfs/cfel/user/mohahmed/ptyphase/scripts/recon_opt.py
 PYTHON=/gpfs/cfel/user/mohahmed/envs/ptyxplore/bin/python
 WORKDIR=${WORKDIR:-${SLURM_SUBMIT_DIR:-$PWD}}                  # override: WORKDIR=... sbatch ...
 OUTDIR=${OUTDIR:-recon_opt}                                      # override: OUTDIR=... sbatch ...
+TAG="${TAG:+${TAG}_}job${SLURM_JOB_ID:-local}"                  # TAG=box150 sbatch ... -> box150_job<ID>
+                                                                 # (a --tag argument still replaces it)
 
 export MPLBACKEND=Agg
 export PYTHONUNBUFFERED=1
@@ -43,7 +48,7 @@ echo "args: $*"
 nvidia-smi -L || true
 
 cd "$WORKDIR"
-"$PYTHON" "$SCRIPT" --outdir "$OUTDIR" --tag "job${SLURM_JOB_ID:-local}" "$@" \
+"$PYTHON" "$SCRIPT" --outdir "$OUTDIR" --tag "$TAG" "$@" \
     | grep --line-buffered -v -E "^(Function '.*' executed in)"
 
 echo "done $(date)"
